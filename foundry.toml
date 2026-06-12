@@ -11,4 +11,12 @@ remappings = [
     "halmos-cheatcodes/=lib/halmos-cheatcodes/src/",
 ]
 
+# Lockstep invariant suites in test/fuzz/ drive two implementations per call; the forge
+# defaults (256 runs x 500 depth) push the suite past 4 minutes. This keeps CI under ~30s
+# while still exploring ~16k calls per invariant — raise via FOUNDRY_INVARIANT_RUNS /
+# FOUNDRY_INVARIANT_DEPTH for deep local sessions.
+[invariant]
+runs = 64
+depth = 256
+
 # See more config options https://github.com/foundry-rs/foundry/blob/master/crates/config/README.md#all-options
