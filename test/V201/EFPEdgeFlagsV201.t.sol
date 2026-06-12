@@ -32,6 +32,9 @@ contract EFPEdgeFlagsV201Test is Test {
         assertEq(graph.followerCount(bob), 1);
         assertEq(graph.followingCount(alice), 1);
         assertEq(graph.followerCount(alice), 0);
+        // A clean follow counts toward the v1 Followers/Following definitions too.
+        assertEq(graph.effectiveFollowerCount(bob), 1);
+        assertEq(graph.effectiveFollowingCount(alice), 1);
         assertEq(graph.edgeFlags(alice, bob), graph.FLAG_FOLLOW());
     }
 
@@ -67,6 +70,8 @@ contract EFPEdgeFlagsV201Test is Test {
         assertFalse(graph.isFollowing(alice, bob));
         assertEq(graph.followerCount(bob), 0);
         assertEq(graph.followingCount(alice), 0);
+        assertEq(graph.effectiveFollowerCount(bob), 0);
+        assertEq(graph.effectiveFollowingCount(alice), 0);
         assertEq(graph.edgeFlags(alice, bob), 0);
     }
 
@@ -110,24 +115,80 @@ contract EFPEdgeFlagsV201Test is Test {
         assertEq(graph.followingCount(alice), 0);
     }
 
-    function test_SetBlocked_TogglesFlagWithoutTouchingCounts() public {
-        vm.prank(bob);
-        graph.follow(alice);
+    function test_SetBlocked_ExcludesFromEffectiveCountsButKeepsRaw() public {
+        vm.prank(alice);
+        graph.follow(bob);
 
         vm.expectEmit(true, true, false, true);
-        emit EFPEdgeFlagsV201.EdgeFlagsUpdated(alice, bob, graph.FLAG_BLOCK());
+        emit EFPEdgeFlagsV201.EdgeFlagsUpdated(alice, bob, graph.FLAG_FOLLOW() | graph.FLAG_BLOCK());
 
         vm.prank(alice);
         graph.setBlocked(bob, true);
 
         assertTrue(graph.isBlocked(alice, bob));
-        // Raw counts are unaffected by block flags; effective semantics are derived per-pair.
-        assertEq(graph.followerCount(alice), 1);
-        assertEq(graph.followingCount(bob), 1);
+        assertTrue(graph.isFollowing(alice, bob)); // raw edge survives
+
+        // v1 semantics: a list that blocks an account is excluded from that account's Followers
+        // (and from the list's own Following) — raw counts keep the underlying edge.
+        assertEq(graph.followerCount(bob), 1);
+        assertEq(graph.followingCount(alice), 1);
+        assertEq(graph.effectiveFollowerCount(bob), 0);
+        assertEq(graph.effectiveFollowingCount(alice), 0);
 
         vm.prank(alice);
         graph.setBlocked(bob, false);
         assertFalse(graph.isBlocked(alice, bob));
+        assertEq(graph.effectiveFollowerCount(bob), 1);
+        assertEq(graph.effectiveFollowingCount(alice), 1);
+    }
+
+    function test_PreemptiveMute_ExcludesLaterFollowFromEffectiveCounts() public {
+        // Flags are per-edge state and may exist before the follow does.
+        vm.startPrank(alice);
+        graph.setMuted(bob, true);
+        graph.follow(bob);
+        vm.stopPrank();
+
+        assertEq(graph.followerCount(bob), 1);
+        assertEq(graph.effectiveFollowerCount(bob), 0);
+        assertEq(graph.effectiveFollowingCount(alice), 0);
+
+        vm.prank(alice);
+        graph.setMuted(bob, false);
+        assertEq(graph.effectiveFollowerCount(bob), 1);
+        assertEq(graph.effectiveFollowingCount(alice), 1);
+    }
+
+    function test_UnfollowWhileBlocked_EffectiveCountsStayConsistent() public {
+        vm.startPrank(alice);
+        graph.follow(bob);
+        graph.setBlocked(bob, true); // effective already 0 here
+        graph.unfollow(bob); // raw drops; effective must not underflow
+        vm.stopPrank();
+
+        assertEq(graph.followerCount(bob), 0);
+        assertEq(graph.effectiveFollowerCount(bob), 0);
+
+        // Refollow while the block flag still stands: raw returns, effective does not.
+        vm.prank(alice);
+        graph.follow(bob);
+        assertEq(graph.followerCount(bob), 1);
+        assertEq(graph.effectiveFollowerCount(bob), 0);
+    }
+
+    function test_EffectiveCounts_RequireClearingEveryExclusionFlag() public {
+        vm.startPrank(alice);
+        graph.follow(bob);
+        graph.setBlocked(bob, true);
+        graph.setMuted(bob, true);
+
+        // Clearing only one of two exclusion flags is not enough (v1: block and mute both exclude).
+        graph.setBlocked(bob, false);
+        assertEq(graph.effectiveFollowerCount(bob), 0);
+
+        graph.setMuted(bob, false);
+        vm.stopPrank();
+        assertEq(graph.effectiveFollowerCount(bob), 1);
     }
 
     function test_SetMuted_IsIdempotent() public {
@@ -228,6 +289,8 @@ contract EFPEdgeFlagsV201Test is Test {
         assertFalse(graph.isFollowing(from, to));
         assertEq(graph.followerCount(to), 0);
         assertEq(graph.followingCount(from), 0);
+        assertEq(graph.effectiveFollowerCount(to), 0);
+        assertEq(graph.effectiveFollowingCount(from), 0);
     }
 }
 

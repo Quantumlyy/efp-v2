@@ -13,20 +13,29 @@ contracts gain synchronous `isFollowing` / `isMutual` / `isBlocked` / count quer
 ## Storage written per follow
 
 ```solidity
-edgeFlags[from][to]   |= FLAG_FOLLOW;  // 1 slot (new edges: zero -> nonzero)
-followingCount[from]  += 1;            // 1 slot
-followerCount[to]     += 1;            // 1 slot
+edgeFlags[from][to]    |= FLAG_FOLLOW;          // 1 slot (new edges: zero -> nonzero)
+_followingCounts[from]  Counts{raw, effective}   // 1 slot (both tallies packed)
+_followerCounts[to]     Counts{raw, effective}   // 1 slot (both tallies packed)
 ```
 
-Block / mute / top8 are bits in the same flags word — adding them to an existing edge is a single
-warm SSTORE. Raw counts ignore block/mute on purpose; effective visibility is derived per-pair.
+Block / mute / top8 are bits in the same flags word — adding them to an existing edge is a
+single warm SSTORE plus the packed-counter repair.
+
+## Counts: raw vs effective (v1 semantics)
+
+v1 defines **Followers**/**Following** as excluding records tagged `block` or `mute` — a rule v1
+enforces in indexers. Here it is contract state: `effectiveFollowerCount` / 
+`effectiveFollowingCount` implement exactly that definition (flag flips on a followed edge move
+the effective tally; raw keeps the underlying edge). Both tallies pack into one slot per account
+per direction, so the v1-faithful behavior costs no additional storage slots.
 
 ## What you get / don't get onchain
 
 | Query | Onchain? |
 |---|---|
 | `isFollowing(a, b)`, `isMutual(a, b)`, `isBlocked`, `isMuted`, `isTop8` | yes |
-| `followerCount(b)`, `followingCount(a)` | yes |
+| `followerCount` / `followingCount` (raw) | yes |
+| `effectiveFollowerCount` / `effectiveFollowingCount` (v1 Followers/Following) | yes |
 | `relation(a, b)` — both directions packed in one word | yes |
 | `followersOf(b)[i]` / enumeration / pagination | **no — events + indexer only** |
 
@@ -40,9 +49,10 @@ against `BaselineListOpsGasBench`.
 
 - `relation(a, b)` is the primitive the chat ranked most important for consuming contracts:
   bits 0..127 = `a -> b` flags, bits 128..255 = `b -> a` flags.
-- Top8 is a capped flag (`MAX_TOP8 = 8`) rather than a v1-style string tag; it is independent of
-  FOLLOW (setting/unsetting follow never touches it), which diverges from v1's record-attached
-  tags deliberately — the chat recommends splitting these concerns into layers.
+- Top8 is a **hard** onchain cap (`MAX_TOP8 = 8`) per the chat's proposal; v1's `top8` tag is
+  soft — unbounded onchain, with UIs showing the 8 most recent. Deliberate divergence.
+- v1's "block takes precedence over mute" is an app-display rule; both flags can coexist here
+  and both equally exclude the edge from effective counts (matching v1's count behavior).
 - Double-follow and unfollow-without-edge revert so counters can never drift.
 
 ## Files

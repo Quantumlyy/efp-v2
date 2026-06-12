@@ -11,8 +11,15 @@ pragma solidity ^0.8.23;
  * @dev Storage per follow: one flags slot (`edgeFlags[from][to]`) and two counter slots — no
  *      adjacency arrays anywhere, which is what keeps writes close to v1's append-only cost.
  *      Block/mute/top8 live in the same flags word, so adding them to an existing edge is a
- *      single warm SSTORE. Raw counts deliberately ignore block/mute (effective semantics are
- *      derived per-pair by callers), so flag changes never need to touch counters.
+ *      single warm SSTORE.
+ *
+ *      Counts come in two flavors, packed into one slot per account per direction so the
+ *      v1-faithful variant costs no extra storage:
+ *      - **raw**: every FOLLOW edge, regardless of other flags.
+ *      - **effective**: v1's Followers/Following definitions — FOLLOW edges whose flags carry
+ *        neither "block" nor "mute" ("List Records with this tag are not included in Followers
+ *        count, even if the List Record has other tags"). v1 enforces this rule in indexers;
+ *        here it is contract state.
  *
  *      The most important consumer primitive is `relation(a, b)`: both directions of a pair
  *      packed into one word, designed for "can A interact with B" checks by other contracts.
@@ -23,17 +30,25 @@ contract EFPEdgeFlagsV201 {
     uint256 public constant FLAG_MUTE = 1 << 2;
     uint256 public constant FLAG_TOP8 = 1 << 3;
 
+    /// @dev Flags that exclude a FOLLOW edge from the effective (v1-definition) counts.
+    uint256 private constant EXCLUSION_FLAGS = FLAG_BLOCK | FLAG_MUTE;
+
     /// @notice Maximum number of accounts an actor may flag as top8 at once.
+    /// @dev Stricter than v1, where "top8" is an unbounded tag and UIs show the 8 most recent;
+    ///      the source chat proposes a hard onchain bound instead.
     uint256 public constant MAX_TOP8 = 8;
+
+    /// @dev Raw and effective tallies packed into a single storage slot.
+    struct Counts {
+        uint128 raw;
+        uint128 effective;
+    }
 
     /// @notice Packed relationship flags for the directed pair `from -> to`.
     mapping(address from => mapping(address to => uint256)) public edgeFlags;
 
-    /// @notice Number of accounts whose FOLLOW flag points at `account` (raw, ignores blocks).
-    mapping(address account => uint256) public followerCount;
-
-    /// @notice Number of accounts `account`'s FOLLOW flag points at (raw, ignores blocks).
-    mapping(address account => uint256) public followingCount;
+    mapping(address account => Counts) private _followerCounts;
+    mapping(address account => Counts) private _followingCounts;
 
     /// @notice Number of FLAG_TOP8 edges currently set by `account`.
     mapping(address account => uint256) public top8Count;
@@ -41,7 +56,7 @@ contract EFPEdgeFlagsV201 {
     /// @notice Canonical follow event; indexers reconstruct enumeration from these.
     event Follow(address indexed follower, address indexed target);
 
-    /// @notice Canonical unfollow event; indexers reconstruct enumeration from these.
+    /// @notice Canonical unfollow event.
     event Unfollow(address indexed follower, address indexed target);
 
     /// @notice Emitted on block/mute/top8 changes with the resulting full flags word.
@@ -74,14 +89,14 @@ contract EFPEdgeFlagsV201 {
     }
 
     /**
-     * @notice Sets or clears FLAG_BLOCK on `msg.sender -> target`. Idempotent; raw follower
-     *         counts are unaffected (consumers derive effective visibility per-pair).
+     * @notice Sets or clears FLAG_BLOCK on `msg.sender -> target`. Idempotent. Raw counts keep
+     *         the underlying edge; effective counts apply the v1 exclusion rule.
      */
     function setBlocked(address target, bool blocked) external {
         _setFlag(msg.sender, target, FLAG_BLOCK, blocked);
     }
 
-    /// @notice Sets or clears FLAG_MUTE on `msg.sender -> target`. Idempotent.
+    /// @notice Sets or clears FLAG_MUTE on `msg.sender -> target`. Idempotent; same count rule.
     function setMuted(address target, bool muted) external {
         _setFlag(msg.sender, target, FLAG_MUTE, muted);
     }
@@ -99,7 +114,7 @@ contract EFPEdgeFlagsV201 {
         _setFlag(msg.sender, target, FLAG_TOP8, enabled);
     }
 
-    /// @return True when `from`'s FOLLOW flag points at `to`.
+    /// @return True when `from`'s FOLLOW flag points at `to` (raw, ignores block/mute).
     function isFollowing(address from, address to) public view returns (bool) {
         return edgeFlags[from][to] & FLAG_FOLLOW != 0;
     }
@@ -122,6 +137,26 @@ contract EFPEdgeFlagsV201 {
     /// @return True when `from` flags `to` as top8.
     function isTop8(address from, address to) external view returns (bool) {
         return edgeFlags[from][to] & FLAG_TOP8 != 0;
+    }
+
+    /// @return Raw follower tally of `account` (every FOLLOW edge, block/mute included).
+    function followerCount(address account) external view returns (uint256) {
+        return _followerCounts[account].raw;
+    }
+
+    /// @return Raw following tally of `account`.
+    function followingCount(address account) external view returns (uint256) {
+        return _followingCounts[account].raw;
+    }
+
+    /// @notice v1 "Followers": FOLLOW edges pointing at `account` excluding block/mute edges.
+    function effectiveFollowerCount(address account) external view returns (uint256) {
+        return _followerCounts[account].effective;
+    }
+
+    /// @notice v1 "Following": accounts `account` follows excluding block/mute edges.
+    function effectiveFollowingCount(address account) external view returns (uint256) {
+        return _followingCounts[account].effective;
     }
 
     /**
@@ -155,9 +190,16 @@ contract EFPEdgeFlagsV201 {
         uint256 flags = edgeFlags[from][to];
         require(flags & FLAG_FOLLOW == 0, "EFPEdgeFlagsV201: already following");
         edgeFlags[from][to] = flags | FLAG_FOLLOW;
+
         unchecked {
-            followingCount[from]++;
-            followerCount[to]++;
+            _followingCounts[from].raw++;
+            _followerCounts[to].raw++;
+            // Pre-existing block/mute flags keep the new edge out of the effective counts
+            // (matches v1: such records never count toward Followers/Following).
+            if (flags & EXCLUSION_FLAGS == 0) {
+                _followingCounts[from].effective++;
+                _followerCounts[to].effective++;
+            }
         }
         emit Follow(from, to);
     }
@@ -166,19 +208,43 @@ contract EFPEdgeFlagsV201 {
         uint256 flags = edgeFlags[from][to];
         require(flags & FLAG_FOLLOW != 0, "EFPEdgeFlagsV201: not following");
         edgeFlags[from][to] = flags & ~FLAG_FOLLOW;
+
         unchecked {
-            followingCount[from]--;
-            followerCount[to]--;
+            _followingCounts[from].raw--;
+            _followerCounts[to].raw--;
+            if (flags & EXCLUSION_FLAGS == 0) {
+                _followingCounts[from].effective--;
+                _followerCounts[to].effective--;
+            }
         }
         emit Unfollow(from, to);
     }
 
+    /// @dev Flips one flag and repairs the effective counters on FOLLOW-visibility transitions.
     function _setFlag(address from, address to, uint256 flag, bool enabled) internal {
         _checkTarget(from, to);
         uint256 flags = edgeFlags[from][to];
-        flags = enabled ? flags | flag : flags & ~flag;
-        edgeFlags[from][to] = flags;
-        emit EdgeFlagsUpdated(from, to, flags);
+        uint256 newFlags = enabled ? flags | flag : flags & ~flag;
+        if (newFlags == flags) {
+            // Idempotent no-op: never double-adjust the effective counters.
+            emit EdgeFlagsUpdated(from, to, flags);
+            return;
+        }
+
+        bool wasEffective = flags & FLAG_FOLLOW != 0 && flags & EXCLUSION_FLAGS == 0;
+        bool nowEffective = newFlags & FLAG_FOLLOW != 0 && newFlags & EXCLUSION_FLAGS == 0;
+        edgeFlags[from][to] = newFlags;
+
+        unchecked {
+            if (wasEffective && !nowEffective) {
+                _followingCounts[from].effective--;
+                _followerCounts[to].effective--;
+            } else if (!wasEffective && nowEffective) {
+                _followingCounts[from].effective++;
+                _followerCounts[to].effective++;
+            }
+        }
+        emit EdgeFlagsUpdated(from, to, newFlags);
     }
 
     function _checkTarget(address from, address to) internal pure {
