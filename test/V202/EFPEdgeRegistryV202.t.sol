@@ -38,11 +38,12 @@ contract EFPEdgeRegistryV202Test is Test {
         assertEq(graph.followingAt(alice, 0), bob);
         assertEq(graph.followerAt(bob, 0), alice);
 
-        (bool active, uint32 outIndex, uint32 inIndex, uint64 updatedAt) = graph.edgeState(alice, bob);
+        (bool active, uint32 outIndex, uint32 inIndex, uint64 followedAt) = graph.edgeState(alice, bob);
         assertTrue(active);
         assertEq(outIndex, 0);
         assertEq(inIndex, 0);
-        assertEq(updatedAt, 1000);
+        assertEq(followedAt, 1000);
+        assertEq(graph.followedAt(alice, bob), 1000);
     }
 
     function test_Unfollow_RemovesEdgeAndClearsState() public {
@@ -58,11 +59,12 @@ contract EFPEdgeRegistryV202Test is Test {
         assertEq(graph.followingCount(alice), 0);
         assertEq(graph.followerCount(bob), 0);
 
-        (bool active, uint32 outIndex, uint32 inIndex, uint64 updatedAt) = graph.edgeState(alice, bob);
+        (bool active, uint32 outIndex, uint32 inIndex, uint64 followedAt) = graph.edgeState(alice, bob);
         assertFalse(active);
         assertEq(outIndex, 0);
         assertEq(inIndex, 0);
-        assertEq(updatedAt, 0);
+        assertEq(followedAt, 0);
+        assertEq(graph.followedAt(alice, bob), 0);
     }
 
     function test_Unfollow_SwapAndPop_FixesInboundIndexes() public {
@@ -113,10 +115,12 @@ contract EFPEdgeRegistryV202Test is Test {
     }
 
     function test_Refollow_AppendsAtEnd() public {
+        vm.warp(500);
         vm.startPrank(alice);
         graph.follow(bob);
         graph.follow(carol);
         graph.unfollow(bob);
+        vm.warp(900);
         graph.follow(bob);
         vm.stopPrank();
 
@@ -125,6 +129,7 @@ contract EFPEdgeRegistryV202Test is Test {
         assertEq(graph.followingAt(alice, 1), bob);
         (, uint32 outIndex,,) = graph.edgeState(alice, bob);
         assertEq(outIndex, 1);
+        assertEq(graph.followedAt(alice, bob), 900); // refollow starts a fresh stint
     }
 
     function test_FollowersPage_WalksWithCursor() public {
@@ -153,6 +158,10 @@ contract EFPEdgeRegistryV202Test is Test {
         (address[] memory empty, uint256 next4) = graph.followersPage(bob, 99, 2);
         assertEq(empty.length, 0);
         assertEq(next4, 0);
+
+        // limit == 0 would make the nextCursor protocol loop forever; reject it outright.
+        vm.expectRevert(bytes("EFPEdgeRegistryV202: zero limit"));
+        graph.followersPage(bob, 1, 0);
     }
 
     function test_FollowingPage_WalksWithCursor() public {

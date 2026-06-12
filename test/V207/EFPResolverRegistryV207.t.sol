@@ -141,6 +141,17 @@ contract EFPResolverRegistryV207Test is Test {
         assertEq(canonical.followingCount(bob), 1);
     }
 
+    function test_FollowedAt_OnCanonicalResolver() public {
+        vm.warp(777);
+        vm.prank(alice);
+        registry.follow(bob);
+        assertEq(canonical.followedAt(alice, bob), 777);
+
+        vm.prank(alice);
+        registry.unfollow(bob);
+        assertEq(canonical.followedAt(alice, bob), 0);
+    }
+
     function test_RevertWhen_CanonicalCalledDirectly() public {
         vm.prank(alice);
         vm.expectRevert(bytes("EFPCanonicalResolverV207: not registry"));

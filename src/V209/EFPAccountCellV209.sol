@@ -9,23 +9,33 @@ pragma solidity ^0.8.23;
  *
  * @dev Graph mutations are registry-only: the registry is the sole writer that can keep the
  *      `out(a, b) == in(b, a)` invariant true, because it performs both cell writes in one
- *      transaction. Policy is account-only: the cell owner can flag any incoming peer as blocked,
- *      which hides the edge from "visible" views and counts without deleting the peer's follow
- *      (the ❌ entry from the diagrams, not a removal).
+ *      transaction. Policy is account-controlled but registry-routed: the cell owner flags
+ *      incoming peers through the registry's `setIncomingBlocked`, which keeps the canonical
+ *      event stream complete on one static address. The flag hides the edge from "visible"
+ *      views and counts without deleting the peer's follow (the ❌ entry from the diagrams).
+ *
+ *      Position bookkeeping packs two facts into one slot per peer: bits 0..127 hold
+ *      `index + 1` in the adjacency array (0 = absent) and bits 128..191 hold the edge's
+ *      since-timestamp — so "followed since" costs no extra storage. Swap-and-pop repairs only
+ *      the index half of a moved entry, preserving its timestamp.
  */
 contract EFPAccountCellV209 {
     /// @notice Registry allowed to mutate graph state in this cell.
     address public immutable registry;
 
-    /// @notice Account this cell belongs to; sole controller of cell policy.
+    /// @notice Account this cell belongs to; controls cell policy (via the registry).
     address public immutable account;
+
+    /// @dev Low 128 bits of a position entry hold `index + 1`; bits above hold the timestamp.
+    uint256 private constant INDEX_MASK = type(uint128).max;
+    uint256 private constant SINCE_SHIFT = 128;
 
     address[] private _outgoing; // ext: accounts this cell's owner follows
     address[] private _incoming; // int: accounts following this cell's owner
 
-    /// @dev Position + 1 in `_outgoing` / `_incoming`; 0 means absent.
-    mapping(address peer => uint256) private _outIndexPlus1;
-    mapping(address peer => uint256) private _inIndexPlus1;
+    /// @dev Packed position entries; 0 means absent. See contract-level layout note.
+    mapping(address peer => uint256) private _outEntries;
+    mapping(address peer => uint256) private _inEntries;
 
     /// @notice Standing block flags on incoming peers; persists independently of edges.
     mapping(address peer => bool) public incomingBlocked;
@@ -46,30 +56,25 @@ contract EFPAccountCellV209 {
         _;
     }
 
-    modifier onlyAccount() {
-        require(msg.sender == account, "EFPAccountCellV209: not cell account");
-        _;
-    }
-
     /// @notice Records that this cell's account follows `to`. Registry-only.
     function addOutgoing(address to) external onlyRegistry {
-        require(_outIndexPlus1[to] == 0, "EFPAccountCellV209: outgoing exists");
+        require(_outEntries[to] == 0, "EFPAccountCellV209: outgoing exists");
         _outgoing.push(to);
-        _outIndexPlus1[to] = _outgoing.length;
+        _outEntries[to] = _outgoing.length | (uint256(uint64(block.timestamp)) << SINCE_SHIFT);
     }
 
     /// @notice Removes the outgoing edge to `to`. Registry-only.
     function removeOutgoing(address to) external onlyRegistry {
-        uint256 indexPlus1 = _outIndexPlus1[to];
-        require(indexPlus1 != 0, "EFPAccountCellV209: no outgoing");
-        _removeAt(_outgoing, _outIndexPlus1, to, indexPlus1);
+        uint256 entry = _outEntries[to];
+        require(entry != 0, "EFPAccountCellV209: no outgoing");
+        _removeAt(_outgoing, _outEntries, to, entry & INDEX_MASK);
     }
 
     /// @notice Records that `from` follows this cell's account. Registry-only.
     function addIncoming(address from) external onlyRegistry {
-        require(_inIndexPlus1[from] == 0, "EFPAccountCellV209: incoming exists");
+        require(_inEntries[from] == 0, "EFPAccountCellV209: incoming exists");
         _incoming.push(from);
-        _inIndexPlus1[from] = _incoming.length;
+        _inEntries[from] = _incoming.length | (uint256(uint64(block.timestamp)) << SINCE_SHIFT);
         if (!incomingBlocked[from]) {
             unchecked {
                 visibleIncomingCount++;
@@ -79,9 +84,9 @@ contract EFPAccountCellV209 {
 
     /// @notice Removes the incoming edge from `from`. Registry-only.
     function removeIncoming(address from) external onlyRegistry {
-        uint256 indexPlus1 = _inIndexPlus1[from];
-        require(indexPlus1 != 0, "EFPAccountCellV209: no incoming");
-        _removeAt(_incoming, _inIndexPlus1, from, indexPlus1);
+        uint256 entry = _inEntries[from];
+        require(entry != 0, "EFPAccountCellV209: no incoming");
+        _removeAt(_incoming, _inEntries, from, entry & INDEX_MASK);
         if (!incomingBlocked[from]) {
             unchecked {
                 visibleIncomingCount--;
@@ -90,31 +95,45 @@ contract EFPAccountCellV209 {
     }
 
     /**
-     * @notice Flags or unflags `peer`'s incoming edge as blocked. Cell-account-only.
+     * @notice Flags or unflags `peer`'s incoming edge as blocked. Registry-only: ALL policy
+     *         writes route through the registry so its mirror event stream is complete — no
+     *         path can change visibility without a log at the static registry address.
      * @dev A standing rule: it applies to existing incoming edges immediately and to any future
      *      ones (preemptive blocks), and survives unfollow/refollow cycles.
+     * @return changed False on idempotent no-ops, letting the registry skip its mirror event.
      */
-    function setIncomingBlocked(address peer, bool blocked) external onlyAccount {
+    function setIncomingBlocked(address peer, bool blocked) external onlyRegistry returns (bool changed) {
         if (incomingBlocked[peer] == blocked) {
-            return; // idempotent: never double-adjust the visible count
+            return false; // idempotent: never double-adjust the visible count
         }
         incomingBlocked[peer] = blocked;
-        if (_inIndexPlus1[peer] != 0) {
+        if (_inEntries[peer] != 0) {
             unchecked {
                 blocked ? visibleIncomingCount-- : visibleIncomingCount++;
             }
         }
         emit IncomingBlockSet(peer, blocked);
+        return true;
     }
 
     /// @return True when this cell's account follows `to`.
     function hasOutgoing(address to) external view returns (bool) {
-        return _outIndexPlus1[to] != 0;
+        return _outEntries[to] != 0;
     }
 
     /// @return True when `from` follows this cell's account (raw, ignoring block flags).
     function hasIncoming(address from) external view returns (bool) {
-        return _inIndexPlus1[from] != 0;
+        return _inEntries[from] != 0;
+    }
+
+    /// @return Timestamp this cell's account started following `to` (0 when not following).
+    function outgoingSince(address to) external view returns (uint256) {
+        return _outEntries[to] >> SINCE_SHIFT;
+    }
+
+    /// @return Timestamp `from` started following this cell's account (0 when not following).
+    function incomingSince(address from) external view returns (uint256) {
+        return _inEntries[from] >> SINCE_SHIFT;
     }
 
     /// @return Number of accounts this cell's owner follows.
@@ -137,10 +156,11 @@ contract EFPAccountCellV209 {
         return _incoming[index];
     }
 
-    /// @dev Shared swap-and-pop with index-map repair.
+    /// @dev Shared swap-and-pop. Repairs the moved entry's index half only — its since-timestamp
+    ///      travels with it untouched.
     function _removeAt(
         address[] storage list,
-        mapping(address => uint256) storage indexPlus1Of,
+        mapping(address => uint256) storage entriesOf,
         address peer,
         uint256 indexPlus1
     ) internal {
@@ -149,9 +169,9 @@ contract EFPAccountCellV209 {
         if (index != lastIndex) {
             address moved = list[lastIndex];
             list[index] = moved;
-            indexPlus1Of[moved] = indexPlus1;
+            entriesOf[moved] = (entriesOf[moved] & ~INDEX_MASK) | indexPlus1;
         }
         list.pop();
-        delete indexPlus1Of[peer];
+        delete entriesOf[peer];
     }
 }

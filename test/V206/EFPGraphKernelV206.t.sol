@@ -51,21 +51,40 @@ contract EFPGraphKernelV206Test is Test {
     }
 
     function test_FollowSugar_WritesFollowNamespace() public {
+        vm.warp(1000);
+        // The FOLLOW payload doubles as the stint timestamp (nonzero == edge exists).
         vm.expectEmit(true, true, true, true);
-        emit EFPGraphKernelV206.EdgeSet(NS_FOLLOW, _v(alice), _v(bob), 1);
+        emit EFPGraphKernelV206.EdgeSet(NS_FOLLOW, _v(alice), _v(bob), 1000);
 
         vm.prank(alice);
         kernel.follow(bob);
 
         assertTrue(kernel.isFollowing(alice, bob));
         assertTrue(kernel.hasEdge(NS_FOLLOW, _v(alice), _v(bob)));
-        assertEq(kernel.edgeData(NS_FOLLOW, _v(alice), _v(bob)), 1);
+        assertEq(kernel.edgeData(NS_FOLLOW, _v(alice), _v(bob)), 1000);
+        assertEq(kernel.followedAt(alice, bob), 1000);
         assertEq(kernel.followingCount(alice), 1);
         assertEq(kernel.followerCount(bob), 1);
         assertEq(kernel.followerAt(bob, 0), alice);
         assertEq(kernel.followingAt(alice, 0), bob);
         assertEq(kernel.outDegree(NS_FOLLOW, _v(alice)), 1);
         assertEq(kernel.inDegree(NS_FOLLOW, _v(bob)), 1);
+    }
+
+    function test_FollowedAt_PayloadIsStintTimestamp() public {
+        vm.warp(100);
+        vm.prank(alice);
+        kernel.follow(bob);
+        assertEq(kernel.followedAt(alice, bob), 100);
+
+        vm.prank(alice);
+        kernel.unfollow(bob);
+        assertEq(kernel.followedAt(alice, bob), 0);
+
+        vm.warp(900);
+        vm.prank(alice);
+        kernel.follow(bob);
+        assertEq(kernel.followedAt(alice, bob), 900); // refollow stamps a fresh stint
     }
 
     function test_UnfollowSugar_ClearsEdge() public {

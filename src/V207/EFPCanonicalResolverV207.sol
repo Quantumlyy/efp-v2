@@ -22,6 +22,7 @@ contract EFPCanonicalResolverV207 is IEFPGraphResolverV207 {
         bool active;
         uint32 outIndex; // position of `to` in _following[from]
         uint32 inIndex; // position of `from` in _followers[to]
+        uint64 followedAt; // stint start; spare struct bits, still one slot
     }
 
     mapping(address from => mapping(address to => Edge)) private _edges;
@@ -47,7 +48,8 @@ contract EFPCanonicalResolverV207 is IEFPGraphResolverV207 {
         uint32 inIndex = uint32(_followers[to].length);
         _following[from].push(to);
         _followers[to].push(from);
-        _edges[from][to] = Edge({active: true, outIndex: outIndex, inIndex: inIndex});
+        _edges[from][to] =
+            Edge({active: true, outIndex: outIndex, inIndex: inIndex, followedAt: uint64(block.timestamp)});
     }
 
     /// @notice Removes `from -> to` from the canonical graph. Registry-only.
@@ -58,6 +60,12 @@ contract EFPCanonicalResolverV207 is IEFPGraphResolverV207 {
         _removeOutbound(from, edge.outIndex);
         _removeInbound(to, edge.inIndex);
         delete _edges[from][to];
+    }
+
+    /// @return Start timestamp of the current `from -> to` follow stint (0 when not following).
+    /// @dev Canonical-resolver extra beyond {IEFPGraphResolverV207}.
+    function followedAt(address from, address to) external view returns (uint256) {
+        return _edges[from][to].followedAt;
     }
 
     /// @inheritdoc IEFPGraphResolverV207

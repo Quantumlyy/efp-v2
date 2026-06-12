@@ -121,6 +121,17 @@ contract EFPCompressedGraphV203Test is Test {
         assertEq(graph.followingAt(alice, 0), bob);
     }
 
+    function test_FollowedAt_StoredInsidePackedEdge() public {
+        vm.warp(1234);
+        vm.prank(alice);
+        graph.follow(bob);
+        assertEq(graph.followedAt(alice, bob), 1234);
+
+        vm.prank(alice);
+        graph.unfollow(bob);
+        assertEq(graph.followedAt(alice, bob), 0);
+    }
+
     function test_FollowersPage_TranslatesIdsToAddresses() public {
         vm.prank(carol);
         graph.follow(bob);
@@ -139,6 +150,9 @@ contract EFPCompressedGraphV203Test is Test {
         assertEq(page2.length, 1);
         assertEq(page2[0], eve);
         assertEq(next2, 0);
+
+        vm.expectRevert(bytes("EFPCompressedGraphV203: zero limit"));
+        graph.followersPage(bob, 1, 0);
     }
 
     function test_FollowingPage_TranslatesIdsToAddresses() public {

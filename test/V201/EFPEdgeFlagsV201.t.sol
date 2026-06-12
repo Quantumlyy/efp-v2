@@ -232,6 +232,31 @@ contract EFPEdgeFlagsV201Test is Test {
         assertEq(graph.top8Count(alice), 1);
     }
 
+    function test_FollowedAt_TracksCurrentFollowStint() public {
+        assertEq(graph.followedAt(alice, bob), 0);
+
+        vm.warp(1000);
+        vm.prank(alice);
+        graph.follow(bob);
+        assertEq(graph.followedAt(alice, bob), 1000);
+
+        // Flag changes on the edge keep the stint timestamp intact.
+        vm.warp(2000);
+        vm.prank(alice);
+        graph.setMuted(bob, true);
+        assertEq(graph.followedAt(alice, bob), 1000);
+
+        vm.prank(alice);
+        graph.unfollow(bob);
+        assertEq(graph.followedAt(alice, bob), 0);
+        assertTrue(graph.isMuted(alice, bob)); // other flags survive the timestamp reset
+
+        vm.warp(3000);
+        vm.prank(alice);
+        graph.follow(bob);
+        assertEq(graph.followedAt(alice, bob), 3000); // a refollow starts a new stint
+    }
+
     function test_Relation_PacksBothDirections() public {
         vm.prank(alice);
         graph.follow(bob);

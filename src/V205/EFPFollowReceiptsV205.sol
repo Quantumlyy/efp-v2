@@ -108,6 +108,7 @@ contract EFPFollowReceiptsV205 is ERC1155 {
         view
         returns (address[] memory page, uint256 nextCursor)
     {
+        require(limit != 0, "EFPFollowReceiptsV205: zero limit"); // limit 0 would loop the cursor protocol
         address[] storage list = _followers[target];
         uint256 length = list.length;
         if (cursor >= length) {

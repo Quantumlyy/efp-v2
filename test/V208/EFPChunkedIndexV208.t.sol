@@ -117,6 +117,10 @@ contract EFPChunkedIndexV208Test is Test {
         (address[] memory all, uint256 nextAll) = graph.followersPage(bob, 0, 100);
         assertEq(all.length, 3);
         assertEq(nextAll, 0);
+
+        // limit == 0 with a mid-log cursor would return nextCursor == cursor forever; reject it.
+        vm.expectRevert(bytes("EFPChunkedIndexV208: zero limit"));
+        graph.followersPage(bob, 1, 0);
     }
 
     function test_BitmapWordBoundary_Above256Followers() public {
@@ -146,6 +150,27 @@ contract EFPChunkedIndexV208Test is Test {
         assertEq(page[0], address(uint160(0x500000 + 250)));
         // seq 270 is skipped: entry 20 in the page is seq 271.
         assertEq(page[20], address(uint160(0x500000 + 271)));
+    }
+
+    function test_FirstFollowedAt_PermanentAcrossRefollow() public {
+        assertEq(graph.firstFollowedAt(bob, alice), 0); // never followed
+
+        vm.warp(100);
+        vm.prank(alice);
+        graph.follow(bob);
+        assertEq(graph.firstFollowedAt(bob, alice), 100);
+        assertEq(graph.followerAtSeq(bob, 0), alice); // address survives the packing
+
+        vm.warp(300);
+        vm.startPrank(alice);
+        graph.unfollow(bob);
+        assertEq(graph.firstFollowedAt(bob, alice), 100); // history is permanent
+        graph.follow(bob);
+        vm.stopPrank();
+
+        // Refollow reuses the original log slot: first-follow identity is preserved.
+        assertEq(graph.firstFollowedAt(bob, alice), 100);
+        assertEq(graph.followerAppendCursor(bob), 1);
     }
 
     function test_BatchFollow_And_BatchUnfollow() public {

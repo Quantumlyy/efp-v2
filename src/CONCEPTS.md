@@ -1,14 +1,15 @@
-# EFP V2 storage concepts (V201–V209)
+# EFP V2 storage concepts (V201–V210)
 
-Nine isolated, individually testable storage architectures for an EFP V2 social graph. Each
-lives in its own `src/V2xx/` directory with a matching `test/V2xx/` suite, implements the same
-core write surface (`follow` / `unfollow` / `batchFollow` / `batchUnfollow`), and plugs into a
-shared gas-benchmark harness so they can be compared against each other and against a v1-style
-append-only baseline. Numbers `V210–V299` are reserved for future concepts.
+Ten isolated, individually testable architectures for an EFP V2 social graph. Each lives in its
+own `src/V2xx/` directory with a matching `test/V2xx/` suite, implements the same core write
+surface (`follow` / `unfollow` / `batchFollow` / `batchUnfollow`), and plugs into a shared
+gas-benchmark harness so they can be compared against each other and against a v1-style
+append-only baseline. Numbers `V211–V299` are reserved for future concepts.
 
-Sources: the ChatGPT "EFP V2 Onchain Revamp" exploration (architecture + gas-cost analysis) and
-the Figma call sketches (registry routing to per-account stores with `int`/`ext` sides and
-❌-flagged entries → V209).
+Sources: the [ChatGPT "EFP V2 Onchain Revamp" exploration](https://chatgpt.com/share/6a284783-1c68-83ed-b3a5-8397bc4940da)
+(architecture + gas-cost analysis), the Figma call sketches (registry routing to per-account
+stores with `int`/`ext` sides and ❌-flagged entries → V209), and — for V210 — the
+[ethcomments gasless prior-approval flow](https://docs.ethcomments.xyz/post-comment-flows#3-gasless-transaction-with-prior-approval).
 
 ## Concept map
 
@@ -23,21 +24,27 @@ the Figma call sketches (registry routing to per-account stores with `int`/`ext`
 | V207 | `EFPResolverRegistryV207` + canonical resolver | ENS-style registry/resolver split | ABI abstraction, not gas |
 | V208 | `EFPChunkedIndexV208` | Chunked append-only reverse index + bitmap | best deletion profile |
 | V209 | `EFPCellRegistryV209` + `EFPAccountCellV209` | Actor-owned state cells (Figma sketches) | UX architecture |
+| V210 | `EFPDelegationRegistryV210` + `EFPDelegatedGraphV210` | RBAC delegation + gasless prior approval (not from the chat) | the v1 Manager/User split, statefully |
 
 ## What each gives other contracts onchain
 
-| | `isFollowing` | counts | reverse enumeration | ordering under churn | extras |
-|---|---|---|---|---|---|
-| Baseline (v1 ops log) | – | – | – | – | cheapest writes |
-| V201 | ✓ | raw + effective (v1 defs) | – (events) | n/a | block/mute/top8 flags, `relation()` |
-| V202 | ✓ | ✓ | ✓ paged | unstable (swap-and-pop) | edge timestamps |
-| V203 | ✓ | ✓ | ✓ paged | unstable | compact ids, future record types |
-| V204 | ✓ | ✓ | ✓ paged (via shard) | unstable | per-target shard isolation |
-| V205 | ✓ (`balanceOf`) | follower ✓ / following count only | ✓ paged | unstable | standard ERC-1155 ABI |
-| V206 | ✓ | ✓ (promoted ns) | ✓ (promoted ns) | unstable | arbitrary namespaces, payloads |
-| V207 | ✓ routed | ✓ routed | ✓ | unstable | per-account resolver override |
-| V208 | ✓ | active ✓ | ✓ paged (holey) | **chronological, stable** | permanent history |
-| V209 | ✓ | raw + visible | ✓ (`incomingAt`) | unstable | target-side incoming blocks |
+| | `isFollowing` | counts | reverse enumeration | `followedAt` onchain | ordering under churn | extras |
+|---|---|---|---|---|---|---|
+| Baseline (v1 ops log) | – | – | – | – | – | cheapest writes |
+| V201 | ✓ | raw + effective (v1 defs) | – (events) | ✓ stint (packed in edge word) | n/a | block/mute/top8 flags, `relation()` |
+| V202 | ✓ | ✓ | ✓ paged | ✓ stint (Edge struct) | unstable (swap-and-pop) | edge state object |
+| V203 | ✓ | ✓ | ✓ paged | ✓ stint (Edge struct) | unstable | compact ids, future record types |
+| V204 | ✓ | ✓ | ✓ paged (via shard) | ✓ stint (Edge struct) | unstable | per-target shard isolation |
+| V205 | ✓ (`balanceOf`) | follower ✓ / following count only | ✓ paged | – (events only) | unstable | standard ERC-1155 ABI |
+| V206 | ✓ | ✓ (promoted ns) | ✓ (promoted ns) | ✓ stint (= FOLLOW payload) | unstable | arbitrary namespaces, payloads |
+| V207 | ✓ routed | ✓ routed | ✓ | ✓ stint (canonical) | unstable | per-account resolver override |
+| V208 | ✓ | active ✓ | ✓ paged (holey) | ✓ **first-ever** (packed in log) | **chronological, stable** | permanent history |
+| V209 | ✓ | raw + visible | ✓ (`incomingAt`) | ✓ stint per side (packed entries) | unstable | target-side incoming blocks, routed policy events |
+| V210 | ✓ | raw | – (events) | – (lite; composes with V201) | n/a | scoped operator roles, gasless approval |
+
+Every `followedAt` above is packed into storage the variant already paid for (spare struct bits,
+flag-word bits, log-entry bytes, position words) — the timestamp is ~free. V205 is the exception:
+its balance slot belongs to OZ's ERC-1155, so timing stays an indexer/event concern there.
 
 ## Measured gas (forge, shared scenarios)
 
@@ -49,25 +56,38 @@ refunds); Refollow runs in a same-transaction warm-slot regime.
 | Variant | Follow (cold actor) | Follow (warm actor) | Unfollow | Refollow | Batch ×10 fresh targets |
 |---|---:|---:|---:|---:|---:|
 | Baseline v1-style log | 64,542 | 47,469 | 47,491¹ | 32,567¹ | 320,421 |
-| V201 edge flags | 66,487 | 49,414 | 21,533 | 3,644 | 531,675 |
-| V202 dual arrays | 110,976 | 93,903 | 30,367 | 4,196 | 976,594 |
-| V203 compressed ids | 147,479² | 64,089 | 33,651 | 4,424 | 1,281,319² |
-| V204 sharded inbound | 141,165 | 124,092 | 40,798 | 5,627 | 1,251,797 |
+| V201 edge flags | 66,560 | 49,487 | 21,576 | 3,703 | 532,493 |
+| V202 dual arrays | 110,976 | 93,903 | 30,367 | 4,196 | 976,550 |
+| V203 compressed ids | 147,833² | 64,443 | 34,065 | 4,708 | 1,284,838² |
+| V204 sharded inbound | 141,519 | 124,446 | 41,212 | 5,910 | 1,255,316 |
 | V205 ERC-1155 receipts | 113,998 | 96,925 | 32,127 | 6,613 | 987,031 |
-| V206 graph kernel | 155,990 | 138,917 | 38,587 | 4,847 | 1,426,660 |
-| V207 registry/resolver | 114,475 | 97,402 | 33,071 | 4,995 | 992,388 |
-| V208 chunked bitmap | 97,734 | 80,661 | 22,320 | 2,838 | 1,186,396 |
-| V209 account cells | 1,248,199³ | 135,024 | 49,755 | 6,932 | 12,474,849³ |
+| V206 graph kernel | 155,989 | 138,916 | 38,587 | 4,846 | 1,426,673 |
+| V207 registry/resolver | 114,829 | 97,756 | 33,485 | 5,278 | 995,928 |
+| V208 chunked bitmap | 97,708 | 80,635 | 22,320 | 2,838 | 1,186,136 |
+| V209 account cells | 1,311,038³ | 135,108 | 49,828 | 7,000 | 13,102,214³ |
+| V210 delegated graph | 70,256⁴ | 53,183 | 24,579 | 4,657 | 524,536 |
 
 ¹ The baseline's "unfollow"/"refollow" are appended ops — the log never shrinks.
 ² Includes one-time vertex-id assignment for fresh accounts; the warm column shows the packed
   uint64-array marginal that makes V203 the cheapest enumerable graph.
 ³ Includes full `new`-deployment of account cells for first-touch accounts (the batch row
   deploys ten target cells). A production build would use CREATE2 minimal-proxy clones.
+⁴ Routed through the delegated `*For` surface — every write pays the registry `hasRoles`
+  staticcall (~3.7k over V201's lite storage), amortized to one check per batch.
+
+Real-transaction nets (`forge test --isolate`: 21k intrinsic + EIP-3529 refunds, receipt-style)
+for the refund-sensitive rows — refunds are capped at ~⅕ of tx gas, so the gross ranking holds:
+
+| | Baseline | V201 | V202 | V203 | V204 | V205 | V206 | V207 | V208 | V209 | V210 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Follow warm (net) | 69,177 | 70,703 | 115,119 | 85,659 | 145,662 | 118,141 | 160,132 | 118,972 | 101,851 | 156,324 | 74,563 |
+| Unfollow (net) | 69,211 | 37,185 | 43,778 | 46,551 | 51,911 | 45,098 | 49,943 | 46,116 | 37,743 | 58,374 | 39,595 |
 
 Headline reads: V201 tracks the v1 baseline within ~2k while adding point queries, v1-definition
-counts and cheap unfollows; V203 beats raw-address arrays by ~30k/follow at steady state; V208
-has the cheapest deletion/refollow profile of the enumerable designs, plus stable ordering.
+counts, free stint timestamps and cheap unfollows; V203 beats raw-address arrays by ~30k/follow
+at steady state; V208 has the cheapest deletion/refollow profile of the enumerable designs plus
+stable ordering; and every stateful variant unfollows cheaper than v1 *net*, because a v1
+unfollow is an append that earns no refund.
 
 ## How these concepts deviate from v1 — read before judging parity
 
@@ -82,11 +102,13 @@ Each is a *protocol decision V2 has to make consciously*, not an accident:
    primary-list indirection, no multiple lists per account. The Figma sketches do show multiple
    cells per account (`EFP - a1`, `EFP - a2`); V209 implements one primary cell and leaves
    multi-cell to a follow-up concept.
-2. **No Owner/Manager/User role split.** In v1 the transaction sender is the *Manager*, who may
-   differ from the *User* the list represents (delegated management, hot-wallet managers,
-   apps writing on your behalf). The chat's designs drop this too (`follow(target)` by sender).
-   A delegation/operator layer is orthogonal to the storage question being benchmarked and
-   would wrap any of these variants the same way — a candidate for its own V21x concept.
+2. **The Owner/Manager/User role split lives in V210 now.** In v1 the transaction sender is the
+   *Manager*, who may differ from the *User* the list represents (delegated management,
+   hot-wallet managers, apps writing on your behalf). The chat's designs drop this
+   (`follow(target)` by sender), and the storage variants keep it dropped so their benchmarks
+   stay clean — but V210 implements the delegation layer properly: scoped roles
+   (follow/unfollow/flags) granted to operators, plus an EIP-712 gasless approval flow, behind a
+   registry any of the other variants could consult.
 3. **Followers/Following definitions.** v1: counts exclude records tagged `block`/`mute`, and
    the rule lives in the indexer. V201 now implements those exact definitions onchain
    (`effectiveFollowerCount`/`effectiveFollowingCount`, packed beside the raw tallies at no

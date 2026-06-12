@@ -35,9 +35,15 @@ contract EFPCellRegistryV209 {
     /// @notice Canonical unfollow event.
     event Unfollow(address indexed follower, address indexed target);
 
+    /// @notice Mirror of cell-level policy changes at this static address, so indexers can
+    ///         reconstruct visibility history without discovering and watching every cell.
+    ///         Complete (cells only accept policy writes from the registry) and minimal
+    ///         (idempotent no-ops emit nothing).
+    event IncomingBlockSet(address indexed account, address indexed peer, bool blocked);
+
     /// @notice Returns `account`'s cell, deploying it on first touch. Permissionless: graph
-    ///         writes stay registry-gated and policy stays account-gated regardless of who pays
-    ///         for the deployment.
+    ///         and policy writes both stay registry-gated regardless of who pays for the
+    ///         deployment, and policy is only accepted from the cell's own account.
     function ensureCell(address account) public returns (EFPAccountCellV209 cell) {
         require(account != address(0), "EFPCellRegistryV209: zero account");
         cell = cellOf[account];
@@ -72,6 +78,21 @@ contract EFPCellRegistryV209 {
         for (uint256 i = 0; i < len; i++) {
             _unfollow(msg.sender, targets[i]);
         }
+    }
+
+    /// @notice The only policy entry point: flags or unflags `peer` on `msg.sender`'s own cell,
+    ///         lazily deploying the cell, and mirrors real changes at this static address.
+    function setIncomingBlocked(address peer, bool blocked) external {
+        EFPAccountCellV209 cell = ensureCell(msg.sender);
+        if (cell.setIncomingBlocked(peer, blocked)) {
+            emit IncomingBlockSet(msg.sender, peer, blocked);
+        }
+    }
+
+    /// @return Timestamp `from` started following `to` (0 when not following).
+    function followedAt(address from, address to) external view returns (uint256) {
+        EFPAccountCellV209 cell = cellOf[from];
+        return address(cell) == address(0) ? 0 : cell.outgoingSince(to);
     }
 
     /// @return True when `from`'s cell holds an outgoing edge to `to` (raw graph state).

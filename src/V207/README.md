@@ -38,6 +38,56 @@ call on every routed read. CCIP-read style resolvers are explicitly out of scope
 synchronous contract-to-contract composability requires same-chain stateful resolvers.
 Run `forge test --match-contract EFPResolverRegistryV207GasBench -vv`.
 
+## Reading directly over RPC (no indexer)
+
+All state is point-queryable with plain `eth_call` — routed reads via the registry, canonical
+truth via the canonical resolver it deployed.
+
+```sh
+# routed reads — answered by each account's chosen resolver (may be a custom one)
+cast call $REGISTRY "isFollowing(address,address)(bool)" $ALICE $BOB
+cast call $REGISTRY "followerCount(address)(uint256)" $BOB
+cast call $REGISTRY "followingCount(address)(uint256)" $ALICE
+cast call $REGISTRY "followingAt(address,uint256)(address)" $ALICE 0
+
+# canonical truth — fetch the canonical resolver, then bypass routing entirely
+CANONICAL=$(cast call $REGISTRY "canonicalResolver()(address)")
+cast call $CANONICAL "isFollowing(address,address)(bool)" $ALICE $BOB
+cast call $CANONICAL "followedAt(address,address)(uint256)" $ALICE $BOB
+```
+
+## Consuming from another contract
+
+Gate a write function (e.g. a follower-only mint) on follow state: code against
+`IEFPGraphResolverV207`, but resolve the **canonical** resolver for security-relevant checks —
+routed reads go through the target account's chosen resolver, which can lie.
+
+```solidity
+interface IEFPGraphResolverV207 {
+    function isFollowing(address from, address to) external view returns (bool);
+}
+
+interface IEFPResolverRegistryV207 {
+    function canonicalResolver() external view returns (IEFPGraphResolverV207);
+}
+
+contract FollowerGatedMint {
+    IEFPGraphResolverV207 public immutable canonical;
+    address public immutable creator;
+
+    constructor(IEFPResolverRegistryV207 registry, address creator_) {
+        // Pin the canonical resolver: registry.isFollowing() routes through custom resolvers.
+        canonical = registry.canonicalResolver();
+        creator = creator_;
+    }
+
+    function mint() external {
+        require(canonical.isFollowing(msg.sender, creator), "FollowerGatedMint: not a follower");
+        // ... mint logic
+    }
+}
+```
+
 ## Files
 
 - `IEFPGraphResolverV207.sol` — the stable read interface.

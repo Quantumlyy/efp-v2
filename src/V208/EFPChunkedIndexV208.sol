@@ -33,7 +33,9 @@ contract EFPChunkedIndexV208 {
     /// @notice Number of accounts `account` currently follows (outbound is count + events only).
     mapping(address account => uint256) public followingCount;
 
-    mapping(address target => mapping(uint256 seq => address)) private _followerLog;
+    /// @dev Packed log entry: bits 0..159 follower address, bits 160..255 first-follow timestamp.
+    ///      The 12 spare bytes beside the address make `firstFollowedAt` free.
+    mapping(address target => mapping(uint256 seq => uint256)) private _followerLog;
 
     /// @notice Canonical follow event.
     event Follow(address indexed follower, address indexed target);
@@ -83,7 +85,21 @@ contract EFPChunkedIndexV208 {
 
     /// @return The follower recorded at log position `seq` (regardless of active state).
     function followerAtSeq(address target, uint256 seq) external view returns (address) {
-        return _followerLog[target][seq];
+        return address(uint160(_followerLog[target][seq]));
+    }
+
+    /**
+     * @notice Timestamp of `follower`'s FIRST-ever follow of `target`; 0 when no history exists.
+     * @dev Permanent, like the log itself: unfollow and refollow never change it, matching this
+     *      design's chronological-identity model. The *current* stint start is an indexer
+     *      question here (events), unlike V201/V202 which track it onchain.
+     */
+    function firstFollowedAt(address target, address follower) external view returns (uint256) {
+        uint256 positionPlus1 = positionOf[target][follower];
+        if (positionPlus1 == 0) {
+            return 0;
+        }
+        return _followerLog[target][positionPlus1 - 1] >> 160;
     }
 
     /// @return True when log position `seq` of `target` is currently active.
@@ -104,6 +120,7 @@ contract EFPChunkedIndexV208 {
         view
         returns (address[] memory page, uint256 nextCursor)
     {
+        require(limit != 0, "EFPChunkedIndexV208: zero limit"); // limit 0 would return nextCursor == cursor forever
         uint256 end = followerAppendCursor[target];
         if (cursor >= end) {
             return (new address[](0), 0);
@@ -117,7 +134,7 @@ contract EFPChunkedIndexV208 {
         uint256 found = 0;
         for (uint256 seq = cursor; seq < scanEnd; seq++) {
             if (_isActive(target, seq)) {
-                page[found] = _followerLog[target][seq];
+                page[found] = address(uint160(_followerLog[target][seq]));
                 found++;
             }
         }
@@ -139,7 +156,7 @@ contract EFPChunkedIndexV208 {
             unchecked {
                 followerAppendCursor[to] = seq + 1;
             }
-            _followerLog[to][seq] = from;
+            _followerLog[to][seq] = uint256(uint160(from)) | (uint256(uint96(block.timestamp)) << 160);
             positionOf[to][from] = seq + 1;
             _setActive(to, seq);
         } else {

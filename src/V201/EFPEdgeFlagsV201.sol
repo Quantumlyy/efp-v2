@@ -4,17 +4,16 @@ pragma solidity ^0.8.23;
 /**
  * @title EFPEdgeFlagsV201
  * @notice Concept V201 — "stateful-lite" edge mapping. The cheapest meaningful stateful V2:
- *         one packed flags word per directed pair plus per-account counters. Point queries
- *         (`isFollowing`, `isMutual`, `isBlocked`, counts) are native onchain state; follower
- *         *enumeration* is intentionally left to indexers via the `Follow`/`Unfollow` events.
+ *         one packed edge word per directed pair plus per-account counters. Point queries
+ *         (`isFollowing`, `isMutual`, `isBlocked`, counts, `followedAt`) are native onchain
+ *         state; follower *enumeration* is intentionally left to indexers via events.
  *
- * @dev Storage per follow: one flags slot (`edgeFlags[from][to]`) and two counter slots — no
- *      adjacency arrays anywhere, which is what keeps writes close to v1's append-only cost.
- *      Block/mute/top8 live in the same flags word, so adding them to an existing edge is a
- *      single warm SSTORE.
+ * @dev Storage per follow: one edge slot and two counter slots — no adjacency arrays anywhere,
+ *      which is what keeps writes close to v1's append-only cost. The edge slot packs both the
+ *      relationship flags (bits 0..15) and the current follow stint's start timestamp
+ *      (bits 16..79), so "since when does A follow B" is onchain at zero extra storage.
  *
- *      Counts come in two flavors, packed into one slot per account per direction so the
- *      v1-faithful variant costs no extra storage:
+ *      Counts come in two flavors, packed into one slot per account per direction:
  *      - **raw**: every FOLLOW edge, regardless of other flags.
  *      - **effective**: v1's Followers/Following definitions — FOLLOW edges whose flags carry
  *        neither "block" nor "mute" ("List Records with this tag are not included in Followers
@@ -33,6 +32,10 @@ contract EFPEdgeFlagsV201 {
     /// @dev Flags that exclude a FOLLOW edge from the effective (v1-definition) counts.
     uint256 private constant EXCLUSION_FLAGS = FLAG_BLOCK | FLAG_MUTE;
 
+    /// @dev Edge-word layout: bits 0..15 hold flags, bits 16..79 hold the stint timestamp.
+    uint256 private constant FLAGS_MASK = 0xFFFF;
+    uint256 private constant FOLLOWED_AT_SHIFT = 16;
+
     /// @notice Maximum number of accounts an actor may flag as top8 at once.
     /// @dev Stricter than v1, where "top8" is an unbounded tag and UIs show the 8 most recent;
     ///      the source chat proposes a hard onchain bound instead.
@@ -44,8 +47,8 @@ contract EFPEdgeFlagsV201 {
         uint128 effective;
     }
 
-    /// @notice Packed relationship flags for the directed pair `from -> to`.
-    mapping(address from => mapping(address to => uint256)) public edgeFlags;
+    /// @dev Packed edge words; read through {edgeFlags} / {followedAt}.
+    mapping(address from => mapping(address to => uint256)) private _edges;
 
     mapping(address account => Counts) private _followerCounts;
     mapping(address account => Counts) private _followingCounts;
@@ -59,7 +62,7 @@ contract EFPEdgeFlagsV201 {
     /// @notice Canonical unfollow event.
     event Unfollow(address indexed follower, address indexed target);
 
-    /// @notice Emitted on block/mute/top8 changes with the resulting full flags word.
+    /// @notice Emitted on block/mute/top8 changes with the resulting flags (timestamp excluded).
     event EdgeFlagsUpdated(address indexed from, address indexed to, uint256 flags);
 
     /// @notice Sets the FOLLOW flag on `msg.sender -> target` and bumps both counters.
@@ -103,7 +106,7 @@ contract EFPEdgeFlagsV201 {
 
     /// @notice Sets or clears FLAG_TOP8 on `msg.sender -> target`, bounded by {MAX_TOP8}.
     function setTop8(address target, bool enabled) external {
-        uint256 flags = edgeFlags[msg.sender][target];
+        uint256 flags = edgeFlags(msg.sender, target);
         bool current = flags & FLAG_TOP8 != 0;
         if (enabled && !current) {
             require(top8Count[msg.sender] < MAX_TOP8, "EFPEdgeFlagsV201: top8 full");
@@ -114,9 +117,23 @@ contract EFPEdgeFlagsV201 {
         _setFlag(msg.sender, target, FLAG_TOP8, enabled);
     }
 
+    /// @return The relationship flags for `from -> to` (timestamp bits masked out).
+    function edgeFlags(address from, address to) public view returns (uint256) {
+        return _edges[from][to] & FLAGS_MASK;
+    }
+
+    /**
+     * @notice Start timestamp of the *current* follow stint of `from -> to`; 0 when not
+     *         following. Unfollow clears it, refollow restamps it — "how long has A followed B"
+     *         is `block.timestamp - followedAt(a, b)`.
+     */
+    function followedAt(address from, address to) external view returns (uint256) {
+        return _edges[from][to] >> FOLLOWED_AT_SHIFT;
+    }
+
     /// @return True when `from`'s FOLLOW flag points at `to` (raw, ignores block/mute).
     function isFollowing(address from, address to) public view returns (bool) {
-        return edgeFlags[from][to] & FLAG_FOLLOW != 0;
+        return _edges[from][to] & FLAG_FOLLOW != 0;
     }
 
     /// @return True when both directions of the pair carry the FOLLOW flag.
@@ -126,17 +143,17 @@ contract EFPEdgeFlagsV201 {
 
     /// @return True when `from` has blocked `to`.
     function isBlocked(address from, address to) external view returns (bool) {
-        return edgeFlags[from][to] & FLAG_BLOCK != 0;
+        return _edges[from][to] & FLAG_BLOCK != 0;
     }
 
     /// @return True when `from` has muted `to`.
     function isMuted(address from, address to) external view returns (bool) {
-        return edgeFlags[from][to] & FLAG_MUTE != 0;
+        return _edges[from][to] & FLAG_MUTE != 0;
     }
 
     /// @return True when `from` flags `to` as top8.
     function isTop8(address from, address to) external view returns (bool) {
-        return edgeFlags[from][to] & FLAG_TOP8 != 0;
+        return _edges[from][to] & FLAG_TOP8 != 0;
     }
 
     /// @return Raw follower tally of `account` (every FOLLOW edge, block/mute included).
@@ -161,12 +178,12 @@ contract EFPEdgeFlagsV201 {
 
     /**
      * @notice Both directions of a pair in one word: bits 0..127 are `a -> b` flags,
-     *         bits 128..255 are `b -> a` flags.
+     *         bits 128..255 are `b -> a` flags (timestamps excluded).
      * @dev This is the single most useful primitive for consuming contracts: one call answers
      *      follow/block/mute in both directions.
      */
     function relation(address a, address b) external view returns (uint256) {
-        return edgeFlags[a][b] | (edgeFlags[b][a] << 128);
+        return edgeFlags(a, b) | (edgeFlags(b, a) << 128);
     }
 
     /// @notice Tuple variant of {relation} for readability in consumers and tests.
@@ -175,8 +192,8 @@ contract EFPEdgeFlagsV201 {
         view
         returns (bool aFollowsB, bool bFollowsA, bool aBlocksB, bool bBlocksA, bool aMutesB, bool bMutesA)
     {
-        uint256 ab = edgeFlags[a][b];
-        uint256 ba = edgeFlags[b][a];
+        uint256 ab = edgeFlags(a, b);
+        uint256 ba = edgeFlags(b, a);
         aFollowsB = ab & FLAG_FOLLOW != 0;
         bFollowsA = ba & FLAG_FOLLOW != 0;
         aBlocksB = ab & FLAG_BLOCK != 0;
@@ -187,9 +204,10 @@ contract EFPEdgeFlagsV201 {
 
     function _follow(address from, address to) internal {
         _checkTarget(from, to);
-        uint256 flags = edgeFlags[from][to];
+        uint256 flags = edgeFlags(from, to);
         require(flags & FLAG_FOLLOW == 0, "EFPEdgeFlagsV201: already following");
-        edgeFlags[from][to] = flags | FLAG_FOLLOW;
+        // Same slot carries flags + the new stint timestamp: no extra storage for `followedAt`.
+        _edges[from][to] = (flags | FLAG_FOLLOW) | (uint256(uint64(block.timestamp)) << FOLLOWED_AT_SHIFT);
 
         unchecked {
             _followingCounts[from].raw++;
@@ -205,9 +223,10 @@ contract EFPEdgeFlagsV201 {
     }
 
     function _unfollow(address from, address to) internal {
-        uint256 flags = edgeFlags[from][to];
+        uint256 flags = edgeFlags(from, to);
         require(flags & FLAG_FOLLOW != 0, "EFPEdgeFlagsV201: not following");
-        edgeFlags[from][to] = flags & ~FLAG_FOLLOW;
+        // Dropping the timestamp bits ends the stint; remaining flags survive.
+        _edges[from][to] = flags & ~FLAG_FOLLOW;
 
         unchecked {
             _followingCounts[from].raw--;
@@ -223,7 +242,8 @@ contract EFPEdgeFlagsV201 {
     /// @dev Flips one flag and repairs the effective counters on FOLLOW-visibility transitions.
     function _setFlag(address from, address to, uint256 flag, bool enabled) internal {
         _checkTarget(from, to);
-        uint256 flags = edgeFlags[from][to];
+        uint256 word = _edges[from][to];
+        uint256 flags = word & FLAGS_MASK;
         uint256 newFlags = enabled ? flags | flag : flags & ~flag;
         if (newFlags == flags) {
             // Idempotent no-op: never double-adjust the effective counters.
@@ -233,7 +253,7 @@ contract EFPEdgeFlagsV201 {
 
         bool wasEffective = flags & FLAG_FOLLOW != 0 && flags & EXCLUSION_FLAGS == 0;
         bool nowEffective = newFlags & FLAG_FOLLOW != 0 && newFlags & EXCLUSION_FLAGS == 0;
-        edgeFlags[from][to] = newFlags;
+        _edges[from][to] = newFlags | (word & ~FLAGS_MASK); // stint timestamp preserved
 
         unchecked {
             if (wasEffective && !nowEffective) {

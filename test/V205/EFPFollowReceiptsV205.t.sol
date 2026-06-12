@@ -202,6 +202,9 @@ contract EFPFollowReceiptsV205Test is Test {
         assertEq(page2.length, 1);
         assertEq(page2[0], dave);
         assertEq(next2, 0);
+
+        vm.expectRevert(bytes("EFPFollowReceiptsV205: zero limit"));
+        receipts.followersPage(bob, 1, 0);
     }
 
     function test_SupportsERC1155Interface() public view {

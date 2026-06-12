@@ -115,6 +115,17 @@ contract EFPShardedGraphV204Test is Test {
         assertEq(graph.followingAt(alice, 0), bob);
     }
 
+    function test_FollowedAt_StoredOnRegistryEdge() public {
+        vm.warp(4242);
+        vm.prank(alice);
+        graph.follow(bob);
+        assertEq(graph.followedAt(alice, bob), 4242);
+
+        vm.prank(alice);
+        graph.unfollow(bob);
+        assertEq(graph.followedAt(alice, bob), 0);
+    }
+
     function test_FollowersPage_RoutesThroughShard() public {
         vm.prank(carol);
         graph.follow(bob);
@@ -133,6 +144,9 @@ contract EFPShardedGraphV204Test is Test {
         assertEq(page2.length, 1);
         assertEq(page2[0], eve);
         assertEq(next2, 0);
+
+        vm.expectRevert(bytes("EFPInboundShardV204: zero limit"));
+        graph.followersPage(bob, 1, 0);
     }
 
     function test_RevertWhen_ShardCalledDirectly() public {

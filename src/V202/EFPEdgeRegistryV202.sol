@@ -27,7 +27,7 @@ contract EFPEdgeRegistryV202 {
         bool active;
         uint32 outIndex; // position of `to` in _following[from]
         uint32 inIndex; // position of `from` in _followers[to]
-        uint64 updatedAt; // timestamp of the follow that created this edge
+        uint64 followedAt; // timestamp of the follow that created this edge (refreshed on refollow)
     }
 
     mapping(address from => mapping(address to => Edge)) private _edges;
@@ -75,10 +75,15 @@ contract EFPEdgeRegistryV202 {
     function edgeState(address from, address to)
         external
         view
-        returns (bool active, uint32 outIndex, uint32 inIndex, uint64 updatedAt)
+        returns (bool active, uint32 outIndex, uint32 inIndex, uint64 followedAt)
     {
         Edge storage edge = _edges[from][to];
-        return (edge.active, edge.outIndex, edge.inIndex, edge.updatedAt);
+        return (edge.active, edge.outIndex, edge.inIndex, edge.followedAt);
+    }
+
+    /// @return Start timestamp of the current `from -> to` follow stint (0 when not following).
+    function followedAt(address from, address to) external view returns (uint256) {
+        return _edges[from][to].followedAt;
     }
 
     /// @return Number of accounts `account` follows.
@@ -133,7 +138,7 @@ contract EFPEdgeRegistryV202 {
         _following[from].push(to);
         _followers[to].push(from);
         _edges[from][to] =
-            Edge({active: true, outIndex: outIndex, inIndex: inIndex, updatedAt: uint64(block.timestamp)});
+            Edge({active: true, outIndex: outIndex, inIndex: inIndex, followedAt: uint64(block.timestamp)});
 
         emit Follow(from, to);
     }
@@ -178,6 +183,7 @@ contract EFPEdgeRegistryV202 {
         view
         returns (address[] memory page, uint256 nextCursor)
     {
+        require(limit != 0, "EFPEdgeRegistryV202: zero limit"); // limit 0 would loop the cursor protocol
         uint256 length = list.length;
         if (cursor >= length) {
             return (new address[](0), 0);

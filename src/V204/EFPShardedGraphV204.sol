@@ -28,6 +28,7 @@ contract EFPShardedGraphV204 {
     struct Edge {
         bool active;
         uint32 outIndex; // position of `to` in _following[from]
+        uint64 followedAt; // stint start; spare struct bits, still one slot
     }
 
     EFPInboundShardV204[] private _shards;
@@ -93,6 +94,11 @@ contract EFPShardedGraphV204 {
         return _edges[from][to].active;
     }
 
+    /// @return Start timestamp of the current `from -> to` follow stint (0 when not following).
+    function followedAt(address from, address to) external view returns (uint256) {
+        return _edges[from][to].followedAt;
+    }
+
     /// @return Number of accounts `account` follows (registry-local state).
     function followingCount(address account) external view returns (uint256) {
         return _following[account].length;
@@ -133,7 +139,7 @@ contract EFPShardedGraphV204 {
 
         uint32 outIndex = uint32(_following[from].length);
         _following[from].push(to);
-        _edges[from][to] = Edge({active: true, outIndex: outIndex});
+        _edges[from][to] = Edge({active: true, outIndex: outIndex, followedAt: uint64(block.timestamp)});
         shardFor(to).addFollower(to, from);
 
         emit Follow(from, to);

@@ -24,6 +24,7 @@ contract EFPCompressedGraphV203 {
         bool active;
         uint32 outIndex; // position of `toId` in _followingIds[fromId]
         uint32 inIndex; // position of `fromId` in _followerIds[toId]
+        uint64 followedAt; // stint start; spare struct bits, still one slot
     }
 
     /// @notice Compact vertex id for an account; 0 means "never seen".
@@ -86,6 +87,16 @@ contract EFPCompressedGraphV203 {
             return false;
         }
         return _edges[fromId][toId].active;
+    }
+
+    /// @return Start timestamp of the current `from -> to` follow stint (0 when not following).
+    function followedAt(address from, address to) external view returns (uint256) {
+        uint64 fromId = idOf[from];
+        uint64 toId = idOf[to];
+        if (fromId == 0 || toId == 0) {
+            return 0;
+        }
+        return _edges[fromId][toId].followedAt;
     }
 
     /// @return Number of accounts `account` follows.
@@ -156,7 +167,8 @@ contract EFPCompressedGraphV203 {
         uint32 inIndex = uint32(_followerIds[toId].length);
         _followingIds[fromId].push(toId);
         _followerIds[toId].push(fromId);
-        _edges[fromId][toId] = Edge({active: true, outIndex: outIndex, inIndex: inIndex});
+        _edges[fromId][toId] =
+            Edge({active: true, outIndex: outIndex, inIndex: inIndex, followedAt: uint64(block.timestamp)});
 
         emit Follow(from, to);
     }
@@ -203,6 +215,7 @@ contract EFPCompressedGraphV203 {
         view
         returns (address[] memory page, uint256 nextCursor)
     {
+        require(limit != 0, "EFPCompressedGraphV203: zero limit"); // limit 0 would loop the cursor protocol
         uint256 length = list.length;
         if (cursor >= length) {
             return (new address[](0), 0);

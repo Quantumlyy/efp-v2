@@ -44,6 +44,56 @@ First-touch surcharge **+20k–45k** one-time; follow with both ids assigned **7
 - Same ordering caveat as V202: swap-and-pop makes enumeration order unstable under churn.
 - 2^64 ids will not exhaust; ids are never reused so `addressOf` history stays valid.
 
+## Reading directly over RPC (no indexer)
+
+All state is point-queryable with plain `eth_call` — the id indirection is fully translated back
+to addresses by the views, and `idOf` / `addressOf` are public for anyone who wants the raw ids.
+
+```sh
+# point query (address-based; returns false if either side was never interned)
+cast call $GRAPH "isFollowing(address,address)(bool)" $ALICE $BOB
+
+# stint start of the current Alice -> Bob follow (0 when not following)
+cast call $GRAPH "followedAt(address,address)(uint256)" $ALICE $BOB
+
+# counts
+cast call $GRAPH "followerCount(address)(uint256)" $BOB
+cast call $GRAPH "followingCount(address)(uint256)" $ALICE
+
+# enumerate Bob's followers, 50 at a time (nextCursor == 0 means done)
+cast call $GRAPH "followersPage(address,uint256,uint256)(address[],uint256)" $BOB 0 50
+
+# raw id translation, if you want to work in vertex-id space directly
+cast call $GRAPH "idOf(address)(uint64)" $ALICE      # 0 means "never seen"
+cast call $GRAPH "addressOf(uint64)(address)" 1
+```
+
+## Consuming from another contract
+
+Any write function can gate on follow state with a single external view call — e.g. only let
+followers of a creator mint.
+
+```solidity
+interface IEFPCompressedGraphV203 {
+    function isFollowing(address from, address to) external view returns (bool);
+}
+
+contract FollowerGatedMint {
+    IEFPCompressedGraphV203 public immutable graph;
+    address public immutable creator;
+
+    constructor(IEFPCompressedGraphV203 graph_, address creator_) {
+        graph = graph_;
+        creator = creator_;
+    }
+
+    function mint() external {
+        require(graph.isFollowing(msg.sender, creator), "FollowerGatedMint: not a follower");
+        // ... mint logic ...
+    }
+}
+```
+
 ## Files
 
 - `EFPCompressedGraphV203.sol` — the whole concept in one contract.

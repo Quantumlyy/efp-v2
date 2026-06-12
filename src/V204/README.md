@@ -49,6 +49,52 @@ see the sharding premium in isolation.
 - Shards keep their own `follower -> index` map so swap-and-pop never calls back into the
   registry.
 
+## Reading directly over RPC (no indexer)
+
+All state is point-queryable with plain `eth_call` — registry views route to shards for you, or
+you can resolve the shard once and hit it directly.
+
+```sh
+# point query + timestamp (registry-local)
+cast call $GRAPH "isFollowing(address,address)(bool)" $ALICE $BOB
+cast call $GRAPH "followedAt(address,address)(uint256)" $ALICE $BOB
+
+# counts — registry-routed (one extra hop inside the call)
+cast call $GRAPH "followingCount(address)(uint256)" $ALICE
+cast call $GRAPH "followerCount(address)(uint256)" $BOB
+
+# cheaper inbound reads: resolve Bob's shard once, then query it directly
+SHARD=$(cast call $GRAPH "shardFor(address)(address)" $BOB)
+cast call $SHARD "followerCount(address)(uint256)" $BOB
+cast call $SHARD "followersPage(address,uint256,uint256)(address[],uint256)" $BOB 0 100
+```
+
+## Consuming from another contract
+
+A write function can gate on follow state with a single registry call — e.g. only followers of
+the project account may mint.
+
+```solidity
+interface IEFPShardedGraphV204 {
+    function isFollowing(address from, address to) external view returns (bool);
+}
+
+contract FollowerGatedMint {
+    IEFPShardedGraphV204 public immutable graph;
+    address public immutable projectAccount;
+
+    constructor(IEFPShardedGraphV204 graph_, address projectAccount_) {
+        graph = graph_;
+        projectAccount = projectAccount_;
+    }
+
+    function mint() external {
+        require(graph.isFollowing(msg.sender, projectAccount), "FollowerGatedMint: not a follower");
+        // ... mint logic
+    }
+}
+```
+
 ## Files
 
 - `EFPShardedGraphV204.sol` — registry: write entry point, outbound state, routed reads.

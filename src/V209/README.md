@@ -19,8 +19,8 @@ the peer's follow, applies preemptively to future follows, and survives unfollow
 ## Storage / calls per follow (steady state)
 
 ```solidity
-registry -> fromCell.addOutgoing(to)   // ext: element + length + index slot
-registry -> toCell.addIncoming(from)   // int: element + length + index slot (+ visible count)
+registry -> fromCell.addOutgoing(to)   // ext: element + length + packed index/since slot
+registry -> toCell.addIncoming(from)   // int: element + length + packed index/since slot (+ visible count)
 ```
 
 First touch of an account additionally deploys its cell — by far the dominant bootstrap cost
@@ -33,6 +33,7 @@ concept readable.
 | Query | Onchain? |
 |---|---|
 | `isFollowing`, raw + visible follower counts, `followerAt`/`followingAt` | yes |
+| `followedAt(from, to)` / cell `outgoingSince`/`incomingSince` timestamps | yes |
 | Per-account policy (incoming blocks) enforced by the owner's own cell | yes |
 | Per-account storage isolation (cells can be reasoned about / migrated independently) | yes |
 | Cheap account bootstrap | **no** — one contract deployment per new account |
@@ -50,8 +51,73 @@ UX path (session keys, delegated managers, sponsored follows), not a gas play. R
 - The Figma sketches show multiple cells per account (`EFP - a1`, `EFP - a2`) and other consumers
   (`Bookmarks`) pointing at the same cells; this concept implements one primary cell per account
   and leaves multi-list cells / extra namespaces to a follow-up (V206 covers namespacing).
-- `ensureCell` is permissionless: anyone may pay to deploy any account's cell, since graph writes
-  stay registry-gated and policy stays account-gated.
+- `ensureCell` is permissionless: anyone may pay to deploy any account's cell, since graph and
+  policy writes are both registry-gated, and the registry only accepts policy from the cell's
+  own account.
+- Position entries pack the adjacency index (low 128 bits) and the edge's since-timestamp into
+  one slot per peer, so "followed since" — `followedAt(from, to)` on the registry,
+  `outgoingSince`/`incomingSince` on cells — costs no extra storage per follow.
+- Policy writes go through the registry only: `setIncomingBlocked(peer, blocked)` lazily deploys
+  the caller's cell, applies the flag there, and mirrors real changes as
+  `IncomingBlockSet(account, peer, blocked)` at the static registry address. Cells reject direct
+  policy calls (even from their own account), which makes the registry stream **complete** — no
+  path can change visibility without a registry log — and change-detection in the cell makes it
+  **minimal** (idempotent no-ops emit nothing anywhere).
+
+## Reading directly over RPC (no indexer)
+
+All graph state is point-queryable with plain `eth_call` — the registry routes reads into the
+per-account cells, so one static address answers everything except cell-native views like
+`incomingSince`.
+
+```sh
+# point query: does ALICE follow BOB?
+cast call $GRAPH "isFollowing(address,address)(bool)" $ALICE $BOB
+
+# counts: raw vs. moderated (visible excludes peers BOB has flagged as blocked)
+cast call $GRAPH "followerCount(address)(uint256)" $BOB
+cast call $GRAPH "visibleFollowerCount(address)(uint256)" $BOB
+
+# enumeration (raw incoming set; order unstable under churn, may include blocked peers)
+cast call $GRAPH "followerAt(address,uint256)(address)" $BOB 0
+
+# when the follow started (0 when not following)
+cast call $GRAPH "followedAt(address,address)(uint256)" $ALICE $BOB
+
+# querying a cell directly: resolve it first, then read the int side
+CELL=$(cast call $GRAPH "cellOf(address)(address)" $BOB)
+cast call $CELL "incomingSince(address)(uint256)" $ALICE
+```
+
+## Consuming from another contract
+
+Follow state can gate writes in other contracts — e.g. a claim only open to a creator's
+followers — and should use `isVisibleFollower` rather than raw `isFollowing` so the target's
+moderation (incoming-block flags) is respected.
+
+```solidity
+interface IEFPCellRegistryV209 {
+    function isVisibleFollower(address from, address to) external view returns (bool);
+}
+
+contract FollowerDrop {
+    IEFPCellRegistryV209 public immutable graph;
+    address public immutable creator;
+    mapping(address claimer => bool) public claimed;
+
+    constructor(IEFPCellRegistryV209 graph_, address creator_) {
+        graph = graph_;
+        creator = creator_;
+    }
+
+    function claim() external {
+        require(graph.isVisibleFollower(msg.sender, creator), "FollowerDrop: not a visible follower");
+        require(!claimed[msg.sender], "FollowerDrop: already claimed");
+        claimed[msg.sender] = true;
+        // mint / unlock here
+    }
+}
+```
 
 ## Files
 

@@ -130,12 +130,11 @@ contract EFPCellRegistryV209Test is Test {
         vm.prank(carol);
         registry.follow(bob);
 
-        EFPAccountCellV209 bobCell = registry.cellOf(bob);
-        vm.expectEmit(true, false, false, true);
-        emit EFPAccountCellV209.IncomingBlockSet(carol, true);
+        vm.expectEmit(true, true, false, true);
+        emit EFPCellRegistryV209.IncomingBlockSet(bob, carol, true);
 
         vm.prank(bob);
-        bobCell.setIncomingBlocked(carol, true);
+        registry.setIncomingBlocked(carol, true);
 
         // The raw edge survives (Figma: the entry is flagged, not removed)...
         assertTrue(registry.isFollowing(carol, bob));
@@ -146,16 +145,15 @@ contract EFPCellRegistryV209Test is Test {
 
         // Unblock restores visibility.
         vm.prank(bob);
-        bobCell.setIncomingBlocked(carol, false);
+        registry.setIncomingBlocked(carol, false);
         assertTrue(registry.isVisibleFollower(carol, bob));
         assertEq(registry.visibleFollowerCount(bob), 1);
     }
 
     function test_PreemptiveBlock_AppliesToLaterFollow() public {
-        // bob blocks eve before any edge exists.
-        EFPAccountCellV209 bobCell = registry.ensureCell(bob);
+        // bob blocks eve before any edge exists (routed call lazily deploys his cell).
         vm.prank(bob);
-        bobCell.setIncomingBlocked(eve, true);
+        registry.setIncomingBlocked(eve, true);
 
         vm.prank(eve);
         registry.follow(bob);
@@ -170,9 +168,8 @@ contract EFPCellRegistryV209Test is Test {
         vm.prank(carol);
         registry.follow(bob);
 
-        EFPAccountCellV209 bobCell = registry.cellOf(bob);
         vm.prank(bob);
-        bobCell.setIncomingBlocked(carol, true);
+        registry.setIncomingBlocked(carol, true);
 
         // Unfollow while blocked: raw count drops, visible count must not underflow.
         vm.prank(carol);
@@ -192,17 +189,80 @@ contract EFPCellRegistryV209Test is Test {
         vm.prank(carol);
         registry.follow(bob);
 
-        EFPAccountCellV209 bobCell = registry.cellOf(bob);
-        vm.startPrank(bob);
-        bobCell.setIncomingBlocked(carol, true);
-        bobCell.setIncomingBlocked(carol, true); // no-op, must not double-decrement
-        vm.stopPrank();
+        vm.prank(bob);
+        registry.setIncomingBlocked(carol, true);
+
+        // The idempotent repeat must neither double-decrement nor emit a spurious mirror event.
+        vm.recordLogs();
+        vm.prank(bob);
+        registry.setIncomingBlocked(carol, true);
+        assertEq(vm.getRecordedLogs().length, 0);
 
         assertEq(registry.visibleFollowerCount(bob), 0);
 
         vm.prank(bob);
-        bobCell.setIncomingBlocked(carol, false);
+        registry.setIncomingBlocked(carol, false);
         assertEq(registry.visibleFollowerCount(bob), 1);
+    }
+
+    function test_SetIncomingBlocked_ViaRegistry_EmitsAtStaticAddress() public {
+        vm.prank(carol);
+        registry.follow(bob);
+
+        // Routed policy writes give indexers one static address to watch.
+        vm.expectEmit(true, true, false, true);
+        emit EFPCellRegistryV209.IncomingBlockSet(bob, carol, true);
+        vm.prank(bob);
+        registry.setIncomingBlocked(carol, true);
+
+        assertFalse(registry.isVisibleFollower(carol, bob));
+        assertEq(registry.visibleFollowerCount(bob), 0);
+        assertEq(registry.followerCount(bob), 1);
+
+        vm.prank(bob);
+        registry.setIncomingBlocked(carol, false);
+        assertTrue(registry.isVisibleFollower(carol, bob));
+        assertEq(registry.visibleFollowerCount(bob), 1);
+    }
+
+    function test_SetIncomingBlocked_ViaRegistry_WorksPreemptivelyWithoutCell() public {
+        // bob has no cell yet; the routed call lazily deploys it.
+        vm.prank(bob);
+        registry.setIncomingBlocked(eve, true);
+
+        vm.prank(eve);
+        registry.follow(bob);
+        assertEq(registry.followerCount(bob), 1);
+        assertEq(registry.visibleFollowerCount(bob), 0);
+    }
+
+    function test_FollowedAt_PerSideAndSwapSafe() public {
+        vm.warp(100);
+        vm.prank(carol);
+        registry.follow(bob);
+        vm.warp(200);
+        vm.prank(dave);
+        registry.follow(bob);
+        vm.warp(300);
+        vm.prank(eve);
+        registry.follow(bob);
+
+        assertEq(registry.followedAt(carol, bob), 100);
+        assertEq(registry.followedAt(eve, bob), 300);
+        assertEq(registry.followedAt(bob, carol), 0); // direction matters
+
+        EFPAccountCellV209 bobCell = registry.cellOf(bob);
+        assertEq(bobCell.incomingSince(carol), 100);
+        assertEq(bobCell.incomingSince(eve), 300);
+
+        // carol leaves: eve's entry swaps into slot 0 — her timestamp must survive the move.
+        vm.prank(carol);
+        registry.unfollow(bob);
+        assertEq(registry.followerAt(bob, 0), eve);
+        assertEq(bobCell.incomingSince(eve), 300);
+        assertEq(bobCell.incomingSince(carol), 0);
+        assertEq(registry.followedAt(carol, bob), 0);
+        assertEq(registry.followedAt(eve, bob), 300);
     }
 
     function test_RevertWhen_CellGraphMutatedDirectly() public {
@@ -217,11 +277,17 @@ contract EFPCellRegistryV209Test is Test {
         vm.stopPrank();
     }
 
-    function test_RevertWhen_PolicySetByNonOwner() public {
+    function test_RevertWhen_CellPolicyCalledDirectly() public {
         EFPAccountCellV209 bobCell = registry.ensureCell(bob);
 
+        // Policy is registry-routed only, so the canonical event stream stays complete —
+        // even the cell's own account cannot bypass it.
         vm.prank(alice);
-        vm.expectRevert(bytes("EFPAccountCellV209: not cell account"));
+        vm.expectRevert(bytes("EFPAccountCellV209: not registry"));
+        bobCell.setIncomingBlocked(alice, true);
+
+        vm.prank(bob);
+        vm.expectRevert(bytes("EFPAccountCellV209: not registry"));
         bobCell.setIncomingBlocked(alice, true);
     }
 

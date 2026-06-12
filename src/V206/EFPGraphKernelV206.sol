@@ -72,7 +72,8 @@ contract EFPGraphKernelV206 {
         _clearEdge(namespace, addressVertex(msg.sender), to);
     }
 
-    /// @notice Strict follow sugar over NS_FOLLOW (duplicate follows revert, payload fixed to 1).
+    /// @notice Strict follow sugar over NS_FOLLOW. The payload is the follow timestamp, which
+    ///         doubles as the stint marker (nonzero == edge exists) at no extra storage cost.
     function follow(address target) external {
         _followStrict(msg.sender, target);
     }
@@ -129,6 +130,15 @@ contract EFPGraphKernelV206 {
         return hasEdge(NS_FOLLOW, addressVertex(from), addressVertex(to));
     }
 
+    /// @return Start timestamp of the current `from -> to` follow stint (the FOLLOW payload;
+    ///         0 when not following).
+    /// @dev SELF-ASSERTED: `setEdge` is a generic upsert into the same slot, so an account can
+    ///      write any nonzero payload over its own outgoing edges. Treat this as account-claimed
+    ///      data; V201/V202 stamp timestamps protocol-side for consumers that need trust.
+    function followedAt(address from, address to) external view returns (uint256) {
+        return edgeData[NS_FOLLOW][addressVertex(from)][addressVertex(to)];
+    }
+
     /// @return Number of accounts `account` follows.
     function followingCount(address account) external view returns (uint256) {
         return outDegree(NS_FOLLOW, addressVertex(account));
@@ -154,7 +164,7 @@ contract EFPGraphKernelV206 {
         bytes32 fromVertex = addressVertex(from);
         bytes32 toVertex = addressVertex(target);
         require(edgeData[NS_FOLLOW][fromVertex][toVertex] == 0, "EFPGraphKernelV206: already following");
-        _setEdge(NS_FOLLOW, fromVertex, toVertex, 1);
+        _setEdge(NS_FOLLOW, fromVertex, toVertex, block.timestamp);
     }
 
     function _setEdge(bytes32 namespace, bytes32 from, bytes32 to, uint256 data) internal {
