@@ -49,6 +49,7 @@ compare relatively:
 | V208 chunked bitmap | 97,708 | 80,635 | 22,320 | 2,838 | 1,186,136 |
 | V209 account cells | 1,311,038³ | 135,108 | 49,828 | 7,000 | 13,102,214³ |
 | V210 delegated graph | 70,256⁴ | 53,183 | 24,579 | 4,657 | 524,536 |
+| V201 assembly twin⁵ | 64,721 | 47,648 | 20,124 | 2,232 | 514,103 |
 
 **Real-transaction nets** — `forge test --isolate` (21k intrinsic + EIP-3529 refunds applied,
 receipt-style). Refunds are capped at ~⅕ of tx gas, so cheap-gross stays cheap-net; the
@@ -67,6 +68,7 @@ baseline's "unfollow" is an *append* and earns nothing:
 | V208 | 101,851 | **37,743** |
 | V209 | 156,324 | 58,374 |
 | V210 | 74,563 | 39,595 |
+| V201 assembly twin⁵ | 68,864 | 36,096 |
 
 ¹ The baseline's unfollow/refollow are appended ops — the log never shrinks, no refunds ever.
 ² Includes one-time vertex-id assignment for fresh accounts; the warm column is the packed-array
@@ -74,6 +76,10 @@ baseline's "unfollow" is an *append* and earns nothing:
 ³ Includes full cell deployment for first-touch accounts (batch row deploys ten target cells);
   production would use CREATE2 minimal-proxy clones.
 ⁴ Routed through the delegated `*For` surface, so every write pays the `hasRoles` staticcall.
+⁵ Drop-in Yul rewrite of V201's hot paths (`src/V201/EFPEdgeFlagsV201Asm.sol`), pinned to the
+  reference by differential + invariant fuzzing in `test/fuzz/`. The delta shrinks to ~843/follow
+  with the optimizer on — see `src/V201/README.md` for the honest comparison before drawing
+  conclusions from this row.
 
 Every variant also answers **"how long has A followed B"** onchain (`followedAt` /
 `firstFollowedAt`), packed into storage the design already paid for — except V205, where the
@@ -133,6 +139,7 @@ src/
 test/
   V201/ … V210/              # per-concept suites (functional + shared gas bench)
   concepts/                  # bench harness, v1-style baseline, consumer-gate demo
+  fuzz/                      # differential + invariant fuzzing (V201 vs its assembly twin)
   halmos/                    # symbolic tests (CI-scoped to the registry)
 examples/ponder/             # minimal event indexer sketch
 ```

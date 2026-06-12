@@ -16,7 +16,7 @@ contract EFPEdgeFlagsV201Test is Test {
     address internal bob = address(0xB0B);
     address internal carol = address(0xCA801);
 
-    function setUp() public {
+    function setUp() public virtual {
         graph = new EFPEdgeFlagsV201();
     }
 
@@ -324,7 +324,7 @@ contract EFPEdgeFlagsV201Test is Test {
 contract EFPEdgeFlagsV201GasBench is ConceptGasBench {
     EFPEdgeFlagsV201 internal graph;
 
-    function setUp() public {
+    function setUp() public virtual {
         graph = new EFPEdgeFlagsV201();
         _seedGraph();
     }

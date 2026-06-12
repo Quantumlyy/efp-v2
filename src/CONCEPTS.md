@@ -89,6 +89,19 @@ at steady state; V208 has the cheapest deletion/refollow profile of the enumerab
 stable ordering; and every stateful variant unfollows cheaper than v1 *net*, because a v1
 unfollow is an append that earns no refund.
 
+### Assembly exploration (V201)
+
+`src/V201/EFPEdgeFlagsV201Asm.sol` answers "would hand-written assembly move these numbers?"
+with a drop-in twin of V201: one keccak chain per edge touch instead of Solidity's re-derivation,
+fused single-SSTORE updates of the packed raw+effective Counts slot, direct LOG3. Result: −1,839
+per follow / −1,452 per unfollow under the repo's optimizer-off profile, shrinking to **−843 /
+−651 with the optimizer on** — i.e. roughly half the visible win is just the optimizer the
+default profile leaves disabled, and the remaining ~1.8% is bounded by storage costs assembly
+cannot touch. Slot-packing, which the reference already does, is the real lever. The twin is
+pinned to the reference by the inherited unit suite plus differential-fuzz and lockstep-invariant
+suites in `test/fuzz/` (byte-identical calldata/returndata/logs/state, ghost-recount counter
+integrity for both implementations). Details and full table: `src/V201/README.md`.
+
 ## How these concepts deviate from v1 — read before judging parity
 
 The concepts deliberately follow the chat's clean-slate brief ("do not constrain yourself with

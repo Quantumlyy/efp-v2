@@ -110,7 +110,73 @@ contract MutualGate {
 }
 ```
 
+## Assembly twin: how much does hand-written Yul actually buy?
+
+`EFPEdgeFlagsV201Asm.sol` is a drop-in twin of the reference — same ABI, events, revert
+strings and storage layout — with the hot write paths rewritten in inline assembly:
+
+1. **One keccak chain per edge touch.** Solidity re-derives the nested `_edges[from][to]` slot
+   on every access (a follow reads then writes the edge = 4 hashes); the twin derives the slot
+   once and threads it through read, write and event.
+2. **Fused counter updates.** `raw` and `effective` share one packed `Counts` slot, so both
+   tallies move with a single `SLOAD`/`add`/`SSTORE` of `1 | (1 << 128)` instead of two masked
+   read-modify-write rounds against the same slot.
+3. **Direct `LOG3`** over scratch space for the three events.
+
+Measured on the shared bench scenarios (`forge test --match-path "test/V201/*" --match-test
+test_Gas`), reference vs. twin:
+
+| Scenario | ref (opt. off) | asm (opt. off) | Δ | ref (opt. on¹) | asm (opt. on¹) | Δ |
+|---|---:|---:|---:|---:|---:|---:|
+| Follow (cold actor) | 66,560 | 64,721 | −1,839 | 64,848 | 64,005 | −843 |
+| Follow (warm actor) | 49,487 | 47,648 | −1,839 | 47,758 | 46,915 | −843 |
+| Unfollow | 21,576 | 20,124 | −1,452 | 20,227 | 19,576 | −651 |
+| Refollow | 3,703 | 2,232 | −1,471 | 2,301 | 1,627 | −674 |
+| Batch ×10 | 532,493 | 514,103 | −18,390 | 517,261 | 508,831 | −8,430 |
+
+¹ `FOUNDRY_OPTIMIZER=true FOUNDRY_OPTIMIZER_RUNS=10000` (the repo's default profile compiles
+with the optimizer off).
+
+Receipt-style (`--isolate`, refunds applied, optimizer off): warm follow 70,703 → 68,864 net,
+unfollow 37,185 → 36,096 net.
+
+**Verdict:** storage dominates this design — a fresh follow pays ~22k+ for its three slot
+writes and ~21k transaction base, so assembly's ceiling was always the arithmetic around those.
+At production optimizer settings the honest win is **~843 gas per follow (~1.8% of the bench
+figure)** and ~650 per unfollow; over half of the optimizer-off delta is recovered by simply
+turning the optimizer on for the plain-Solidity reference. The packing decisions (flags +
+timestamp in the edge word, raw + effective in one Counts slot) were the real gas lever, and
+the reference already has them. Assembly is worth carrying only for a frozen, audit-heavy final
+core; if adopted, the equivalence harness below is the safety contract that comes with it.
+
+## Security harness for the assembly twin
+
+The twin's risk is silent divergence, so all three test layers pin it to the reference:
+
+- **Inherited unit suite** — `test/V201/EFPEdgeFlagsV201Asm.t.sol` reruns every reference unit
+  test (events, revert strings, flag transitions) against the twin through the reference's own
+  type.
+- **Differential fuzz** — `test/fuzz/EFPEdgeFlagsV201Differential.t.sol` replays random
+  operation sequences (including zero-target/self-target/double-follow revert picks) against
+  both contracts with byte-identical calldata and asserts identical success flags, returndata
+  (revert payloads included), log streams, and full observable state.
+- **Lockstep invariants** — `test/fuzz/EFPEdgeFlagsV201Invariant.t.sol` drives both contracts
+  through a stateful handler with ghost bookkeeping and checks the properties this design
+  actually risks: counters always equal a full recount of the edge matrix (raw, effective,
+  follower, following, top8), `effective ≤ raw`, the top8 cap, stint timestamps existing iff
+  the FOLLOW flag does, and `relation` packing consistency — on the reference too, so the
+  Solidity contract gets the same drift protection.
+
+```sh
+forge test --match-path "test/fuzz/*"                      # differential + invariants
+forge test --match-contract EFPEdgeFlagsV201AsmTest        # inherited unit suite
+```
+
 ## Files
 
 - `EFPEdgeFlagsV201.sol` — the whole concept in one contract.
-- Tests: `test/V201/EFPEdgeFlagsV201.t.sol` (functional + shared gas bench).
+- `EFPEdgeFlagsV201Asm.sol` — assembly-optimized drop-in twin (gas exploration; see above).
+- Tests: `test/V201/EFPEdgeFlagsV201.t.sol` (functional + shared gas bench),
+  `test/V201/EFPEdgeFlagsV201Asm.t.sol` (same suite over the twin),
+  `test/fuzz/EFPEdgeFlagsV201Differential.t.sol` + `test/fuzz/EFPEdgeFlagsV201Invariant.t.sol`
+  (equivalence + bookkeeping safety net).
